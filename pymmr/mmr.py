@@ -701,9 +701,12 @@ class GridMMR:
             includeBoundary=True,
             returnParametricCoord=False
             )
-
+            
         tags_list.append(tags)
         coords_list.append(coords.reshape(-1, 3))
+
+        print("tags_list",len(tags_list))
+        print("coords_list",len(coords_list))
 
         # Remove duplicates from nodes shared by adjacent faces.
         surface_tags, indices = np.unique(
@@ -712,7 +715,7 @@ class GridMMR:
         )
         surface_xyz = np.vstack(coords_list)[indices]
 
-        print(coords.shape)
+        print("coords",coords.shape)
 
         z_top = 0.0  # Adapt to your box
         mask = np.isclose(surface_xyz[:, 2], z_top)
@@ -737,7 +740,6 @@ class GridMMR:
             Bx[i] = cst * np.sum(cross[:, 0] * vols / r3) * 1e12
             By[i] = cst * np.sum(cross[:, 1] * vols / r3) * 1e12
             Bz[i] = cst * np.sum(cross[:, 2] * vols / r3) * 1e12
-
 
         return np.column_stack((Bx, By, Bz))
 
