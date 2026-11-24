@@ -28,9 +28,11 @@ os.chdir(ROOT / "examples")
 
 # %%
 
-x = np.arange(-60.0 * 16, 60.01 * 16, 60)
-y = np.arange(-60.0 * 16, 60.01 * 16, 60)
-z = np.arange(-60.0 * 16, 0.01, 60)
+x = np.arange(-60.0 * 16, 60.01 * 16, 60) # 33
+y = np.arange(-60.0 * 16, 60.01 * 16, 60) # 33
+z = np.arange(-60.0 * 16, 0.01, 60) # 17
+
+print('dim',x.shape, y.shape, z.shape, x[0], x[-1], y[0], y[-1], z[0], z[-1])
 
 # pad = np.cumsum(calc_padding(60.0, 10))
 
@@ -59,22 +61,22 @@ tmp = np.kron(c1c2, np.ones((xo.shape[0], 1)))
 xo = np.kron(np.ones((c1c2.shape[0], 1)), xo)
 c1c2 = tmp
 
-# remove some points
-mask = np.ones((xo.shape[0],), dtype=bool)
-mask[5] = False
-mask[200] = False
-mask[-1] = False
-c1c2 = c1c2[mask, :]
-xo = xo[mask, :]
+# # remove some points
+# mask = np.ones((xo.shape[0],), dtype=bool)
+# mask[5] = False
+# mask[200] = False
+# mask[-1] = False
+# c1c2 = c1c2[mask, :]
+# xo = xo[mask, :]
 
-# change order
-ind = np.arange(xo.shape[0])
-ind[7] = 322
-ind[322] = 7
-ind[500] = 14
-ind[14] = 500
-c1c2 = c1c2[ind, :]
-xo = xo[ind, :]
+# # change order
+# ind = np.arange(xo.shape[0])
+# ind[7] = 322
+# ind[322] = 7
+# ind[500] = 14
+# ind[14] = 500
+# c1c2 = c1c2[ind, :]
+# xo = xo[ind, :]
 
 g.set_survey_mmr(xs=c1c2, xo=xo, cs=1.0)
 g.apply_bc = True
@@ -85,6 +87,8 @@ ix = np.where(np.logical_and(g.fv.xc > -200, g.fv.xc < 200))[0]
 iy = np.where(np.logical_and(g.fv.yc > -200, g.fv.yc < 200))[0]
 iz = np.where(np.logical_and(g.dc.fv.zc < -80, g.dc.fv.zc > -480))[0]
 sigma[g.dc.fv.ind((ix, iy, iz))] = 0.1
+
+print(sigma.shape)
 
 # %%
 

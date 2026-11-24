@@ -695,18 +695,16 @@ class GridMMR:
         coords_list = []
 
         for dim, face_tag in faces:
-            tags, coords, _ = gmsh.model.mesh.getNodes(
+            tags, coords, _ = self.fv.model.mesh.getNodes(
             dim=dim,
             tag=face_tag,
             includeBoundary=True,
             returnParametricCoord=False
             )
-            
+
         tags_list.append(tags)
         coords_list.append(coords.reshape(-1, 3))
 
-        print("tags_list",len(tags_list))
-        print("coords_list",len(coords_list))
 
         # Remove duplicates from nodes shared by adjacent faces.
         surface_tags, indices = np.unique(
