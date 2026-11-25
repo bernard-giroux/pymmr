@@ -691,35 +691,41 @@ class GridMMR:
         recursive=False
         )
 
+        print("faces", faces)
         tags_list = []
         coords_list = []
 
         for dim, face_tag in faces:
-            tags, coords, _ = self.fv.model.mesh.getNodes(
+            tags_list, coords_list, _ = self.fv.model.mesh.getNodes(
             dim=dim,
             tag=face_tag,
             includeBoundary=True,
             returnParametricCoord=False
             )
+        
+        coords_list = coords_list.reshape(-1, 3)
 
-        tags_list.append(tags)
-        coords_list.append(coords.reshape(-1, 3))
-
+        print(len(coords_list))
 
         # Remove duplicates from nodes shared by adjacent faces.
         surface_tags, indices = np.unique(
-        np.concatenate(tags_list),
+        tags_list,
         return_index=True
         )
+
         surface_xyz = np.vstack(coords_list)[indices]
 
-        print("coords",coords.shape)
+        print("surface_xyz",surface_xyz.shape)
+
+        print("coords",coords_list.shape)
 
         z_top = 0.0  # Adapt to your box
         mask = np.isclose(surface_xyz[:, 2], z_top)
 
         top_tags = surface_tags[mask]
         top_xyz = surface_xyz[mask]
+
+        print("top_xyz", top_xyz.shape)
 
         ## Biot-Savart law to compute magnetic field B from current density J
         mu0 = 4*np.pi*1e-7
@@ -739,7 +745,7 @@ class GridMMR:
             By[i] = cst * np.sum(cross[:, 1] * vols / r3) * 1e12
             Bz[i] = cst * np.sum(cross[:, 2] * vols / r3) * 1e12
 
-        return np.column_stack((Bx, By, Bz))
+        return top_xyz, np.column_stack((Bx, By, Bz))
 
 
         # if self.fv.nc == self.dc.fv.nc:

@@ -378,63 +378,69 @@ class GridFE(BaseFE):
         }
 
 
-    def ind(self, entity, component=None):
-        """Return the zero-based index of a cell, edge, or face."""
-        self._build_entity_indices()
+    # def ind(self, entity, component=None):
+    #     """Return the zero-based index of a cell, edge, or face."""
+    #     self._build_entity_indices()
 
-        if component not in self._entity_indices:
-            raise ValueError("component must be None, 'edge', or 'face'")
+    #     if component not in self._entity_indices:
+    #         raise ValueError("component must be None, 'edge', or 'face'")
 
-        if component is None and isinstance(entity, tuple) and len(entity) == 3:
-            axes = tuple(np.asarray(ids) for ids in entity)
+    #     if component is None and isinstance(entity, tuple) and len(entity) == 3:
+    #         axes = tuple(np.asarray(ids) for ids in entity)
 
-        if all(ids.ndim == 1 for ids in axes):
-            for ids in axes:
-                if ids.size and ids.dtype.kind not in "iu":
-                    raise TypeError("Cell indices must be integers")
-                if np.any((ids < 0) | (ids >= self.nc)):
-                    raise IndexError("Cell index outside grid")
+    #     if all(ids.ndim == 1 for ids in axes):
+    #         for ids in axes:
+    #             if ids.size and ids.dtype.kind not in "iu":
+    #                 raise TypeError("Cell indices must be integers")
+    #             if np.any((ids < 0) | (ids >= self.nc)):
+    #                 raise IndexError("Cell index outside grid")
 
-            ix, iy, iz = (ids.astype(np.intp, copy=False) for ids in axes)
-            return np.intersect1d(np.intersect1d(ix, iy), iz)
+    #         ix, iy, iz = (ids.astype(np.intp, copy=False) for ids in axes)
+    #         return np.intersect1d(np.intersect1d(ix, iy), iz)
 
-        entities = np.asarray(entity)
-        if entities.size and entities.dtype.kind not in "iu":
-            raise TypeError("Gmsh tags must be integers")
+    #     entities = np.asarray(entity)
+    #     if entities.size and entities.dtype.kind not in "iu":
+    #         raise TypeError("Gmsh tags must be integers")
 
-        index = self._entity_indices[component]
-        try:
-            if component is None:
-                result = [index[tag] for tag in entities.ravel()]
-                shape = entities.shape
-            else:
-                width = 2 if component == "edge" else 3
-                if entities.ndim == 0 or entities.shape[-1] != width:
-                    raise ValueError(f"Each {component} requires {width} node tags")
+    #     index = self._entity_indices[component]
+    #     try:
+    #         if component is None:
+    #             result = [index[tag] for tag in entities.ravel()]
+    #             shape = entities.shape
+    #         else:
+    #             width = 2 if component == "edge" else 3
+    #             if entities.ndim == 0 or entities.shape[-1] != width:
+    #                 raise ValueError(f"Each {component} requires {width} node tags")
 
-                keys = np.sort(entities.reshape(-1, width), axis=1)
-                result = [index[tuple(key)] for key in keys]
-                shape = entities.shape[:-1]
-        except KeyError as exc:
-            raise IndexError(f"Unknown mesh entity: {exc.args[0]}") from None
+    #             keys = np.sort(entities.reshape(-1, width), axis=1)
+    #             result = [index[tuple(key)] for key in keys]
+    #             shape = entities.shape[:-1]
+    #     except KeyError as exc:
+    #         raise IndexError(f"Unknown mesh entity: {exc.args[0]}") from None
 
-        if shape == ():
-            return int(result[0])
-        return np.asarray(result, dtype=np.intp).reshape(shape)
+    #     if shape == ():
+    #         return int(result[0])
+    #     return np.asarray(result, dtype=np.intp).reshape(shape)
 
-    # def ind(self, i, component=None):
-    #     """
-    #     Return the coordinate of a node from its gmsh index.
-    #     """
+    def ind(self, coord, component=None):
+        """
+        Return the index of a voxel from its coordinate.
+        """
+        x, y, z = coord
 
-    #     idx = np.where(self.nodes_idx == i)
+        # idx = np.where(self.nodes_idx == i)
+        element_tag, element_type, node_tags, u, v, w = gmsh.model.mesh.getElementByCoordinates(
+            x, y, z, dim=3
+        )
 
-    #     return self.nodes[idx[0]][0] if len(idx) > 0 else None
+        print("element_tag", element_tag)
+
+        # return self.nodes[idx[0]][0] if len(idx) > 0 else None
     
 
     def revind(self, coord, component=None):
         """
-        Return the gmsh index of a node from its coordinate.
+        Return the coordinate of a voxel from its index.
         """
 
         idx = np.where(np.all(self.nodes == coord, axis=1))
