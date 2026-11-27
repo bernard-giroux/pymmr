@@ -134,16 +134,16 @@ class GridMMR:
 
     units_scaling_factors = {'pT': 1.e12, 'nT': 1.e9}
 
-    def __init__(self, param_fv, units='pT', comm=None, n_threads=1):
+    def __init__(self, param_fv, units='pT', comm=None, n_threads=1, xs=None):
         if len(param_fv) != 3:
             raise ValueError('GridDC: param_fv must have 3 elements')
 
         if param_fv[0].ndim == 1:
-            self.fv = GridFE(param_fv, comm=comm, n_threads=n_threads)
+            self.fv = GridFE(param_fv, comm=comm, n_threads=n_threads, xs=xs)
         else:
             self.fv = MeshFE(param_fv, comm=comm, n_threads=n_threads)
 
-        self.dc = GridDC(param_fv, units='mV', comm=comm, n_threads=n_threads)
+        self.dc = GridDC(param_fv, units='mV', comm=comm, n_threads=n_threads, xs=xs)
         self.dc.verbose = 0
         self.acq_checked = False
         self._xs = None
@@ -160,6 +160,8 @@ class GridMMR:
         self._verbose = 0
         self.pod_p1p2 = None
         self.Q_pod_e = None
+        self.xs = xs
+        print(self.xs)
 
     @property
     def apply_bc(self):
@@ -476,7 +478,7 @@ class GridMMR:
         self.Q = fem.functionspace(self.fv.domain, ("DG", 0)) # Créer un espace de fonction constante (ordre 0)
         self.V_space = fem.functionspace(self.fv.domain, ("Lagrange", 1)) # Créer un espace de fonction linéaire (ordre 1)
         self.sigma = fem.Function(self.Q) # Sigma fonction de Q
-        self.sigma.x.array[:] = sigma # Fond de 1000 Ohm-m (0.001 S/m)
+        self.sigma.x.array[:] = sigma
         self.b = fem.petsc.assemble_vector(fem.form(fem.Constant(self.fv.domain, 0.0) * ufl.TestFunction(self.V_space) * ufl.dx))
         self.u, self.v = ufl.TrialFunction(self.V_space), ufl.TestFunction(self.V_space) # Fonction de solution et de poid
         self.a = self.sigma * ufl.dot(ufl.grad(self.u), ufl.grad(self.v)) * ufl.dx # Weak form (intégrale)
@@ -486,8 +488,8 @@ class GridMMR:
         dof_coordinates = self.V_space.tabulate_dof_coordinates()
 
         reference_point = np.array([
-            0.0,
-            0.0,
+            self.fv.x[0],
+            self.fv.y[0],
             -(self.fv.z[-1]-self.fv.z[0]),
         ])
 
@@ -691,7 +693,6 @@ class GridMMR:
         recursive=False
         )
 
-        print("faces", faces)
         tags_list = []
         coords_list = []
 
@@ -705,8 +706,6 @@ class GridMMR:
         
         coords_list = coords_list.reshape(-1, 3)
 
-        print(len(coords_list))
-
         # Remove duplicates from nodes shared by adjacent faces.
         surface_tags, indices = np.unique(
         tags_list,
@@ -715,17 +714,11 @@ class GridMMR:
 
         surface_xyz = np.vstack(coords_list)[indices]
 
-        print("surface_xyz",surface_xyz.shape)
-
-        print("coords",coords_list.shape)
-
         z_top = 0.0  # Adapt to your box
         mask = np.isclose(surface_xyz[:, 2], z_top)
 
         top_tags = surface_tags[mask]
         top_xyz = surface_xyz[mask]
-
-        print("top_xyz", top_xyz.shape)
 
         ## Biot-Savart law to compute magnetic field B from current density J
         mu0 = 4*np.pi*1e-7

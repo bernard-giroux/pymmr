@@ -28,9 +28,9 @@ os.chdir(ROOT / "examples")
 
 # %%
 
-x = np.arange(-60.0 * 16, 60.01 * 16, 900) # 33
-y = np.arange(-60.0 * 16, 60.01 * 16, 900) # 33
-z = np.arange(-60.0 * 16, 0.01, 900) # 17
+x = np.arange(-60.0 * 16, 60.01 * 16, 60) # 33
+y = np.arange(-60.0 * 16, 60.01 * 16, 60) # 33
+z = np.arange(-60.0 * 16, 0.01, 60) # 17
 
 
 print('dim',x.shape, y.shape, z.shape, x[0], x[-1], y[0], y[-1], z[0], z[-1])
@@ -41,14 +41,14 @@ print('dim',x.shape, y.shape, z.shape, x[0], x[-1], y[0], y[-1], z[0], z[-1])
 # y = np.r_[y[0] - pad[::-1], y, y[-1] + pad]
 # z = np.r_[z[0] - pad, z]
 
-g = GridMMR((x, y, z))
+c1c2 = np.array(
+    [[-600.0, 0.0, 0.0, 600.0, 0.0, 0.0]]
+)
+
+g = GridMMR((x, y, z), xs=c1c2)
 g.verbose = True
 g.set_solver("pardiso")
 
-
-c1c2 = np.array(
-    [[-600.0, 0.0, 0.0, 600.0, 0.0, 0.0], [0.0, -600.0, 0.0, 0.0, 600.0, 0.0]]
-)
 
 xo = np.linspace(-400, 400, 26)
 yo = np.linspace(-400, 400, 26)
@@ -62,36 +62,19 @@ tmp = np.kron(c1c2, np.ones((xo.shape[0], 1)))
 xo = np.kron(np.ones((c1c2.shape[0], 1)), xo)
 c1c2 = tmp
 
-# # remove some points
-# mask = np.ones((xo.shape[0],), dtype=bool)
-# mask[5] = False
-# mask[200] = False
-# mask[-1] = False
-# c1c2 = c1c2[mask, :]
-# xo = xo[mask, :]
-
-# # change order
-# ind = np.arange(xo.shape[0])
-# ind[7] = 322
-# ind[322] = 7
-# ind[500] = 14
-# ind[14] = 500
-# c1c2 = c1c2[ind, :]
-# xo = xo[ind, :]
-
 g.set_survey_mmr(xs=c1c2, xo=xo, cs=1.0)
 g.apply_bc = True
 
+
 sigma = 0.001 + np.zeros((g.dc.nc,))
 
-print(g.fv.ind([0,0,0]))
 
-ix = np.where(np.logical_and(g.fv.xc > -200, g.fv.xc < 200))[0]
+ix = np.where(np.logical_and(g.fv.xc > -200, g.fv.xc < 200))[0] # Nous donne les indices gmsh des voxels
 iy = np.where(np.logical_and(g.fv.yc > -200, g.fv.yc < 200))[0]
 iz = np.where(np.logical_and(g.dc.fv.zc < -80, g.dc.fv.zc > -480))[0]
-sigma[g.dc.fv.ind((ix, iy, iz))] = 0.1
 
-print(sigma.shape)
+sigma[np.unique(np.r_[ix, iy, iz])] = 0.1
+
 # %%
 
 coord, dobs1 = g.fwd_mod(sigma)
@@ -99,13 +82,9 @@ import pandas as pd
 df = pd.DataFrame(np.c_[coord, dobs1], columns=['x', 'y', 'z', 'Bx', 'By', 'Bz'])
 df.to_csv(r"C:\Users\obour\OneDrive - Université Laval\Bureau\data_mmr.csv", index=False)
 
-print(dobs1.shape, dobs1)
-print(x.shape, y.shape, z.shape, c1c2.shape, xo.shape)
-
 filename = "data_mmr.dat"
 header = "c1_x c1_y c1_z c2_x c2_y c2_z obs_x obs_y obs_z Bx By Bz cs"
-print(c1c2.shape, xo.shape, dobs1.shape)
-np.savetxt(filename, np.c_[c1c2, xo, dobs1, np.ones((dobs1.shape[0],))], header=header, fmt="%g")
+# np.savetxt(filename, np.c_[c1c2, xo, dobs1, np.ones((dobs1.shape[0],))], header=header, fmt="%g")
 
 # %%
 

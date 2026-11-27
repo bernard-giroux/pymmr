@@ -281,7 +281,7 @@ class GridFE(BaseFE):
 
     """
 
-    def __init__(self, param, comm=None, n_threads=1):
+    def __init__(self, param, comm=None, n_threads=1, xs=None):
         BaseFE.__init__(self, comm, n_threads)
         x, y, z = param
         self.x = x
@@ -298,15 +298,55 @@ class GridFE(BaseFE):
         self.model.add("GridFE")
 
         # Create a box in Gmsh
-        self.volume_tag = self.model.occ.addBox(0.0, 0.0, -(self.z[-1]-self.z[0]), 
+        self.volume_tag = self.model.occ.addBox(self.x[0], self.y[0], -(self.z[-1]-self.z[0]), 
                                             self.x[-1]-self.x[0], self.y[-1]-self.y[0], self.z[-1]-self.z[0])
 
-        # Set the mesh size for the box with a single size value
-        gmsh.option.setNumber("Mesh.MeshSizeMax", self.x[1]-self.x[0])
-        gmsh.option.setNumber("Mesh.MeshSizeMin", self.x[1]-self.x[0])
 
 
-        self.model.occ.synchronize() # Synchronize changes
+        # # Set the mesh size for the box with a single size value
+        # gmsh.option.setNumber("Mesh.MeshSizeMax", self.x[1]-self.x[0])
+        # gmsh.option.setNumber("Mesh.MeshSizeMin", self.x[1]-self.x[0])#self.x[1]-self.x[0])
+        # Tailles cibles et distances de raffinement (en metres).
+        size_near = (self.x[1]-self.x[0])//100 #5.0
+        size_far = self.x[1]-self.x[0] #60.0
+        dist_near = 0.0
+        dist_far = self.x[1]-self.x[0]
+
+        # Autoriser des tailles differentes pres et loin des electrodes.
+        gmsh.option.setNumber("Mesh.MeshSizeMin", size_near)
+        gmsh.option.setNumber("Mesh.MeshSizeMax", size_far)
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+
+        electrode_tags = []
+        if xs is not None:
+            xs_array = np.atleast_2d(np.asarray(xs, dtype=float))
+            if (xs_array.ndim != 2 or xs_array.shape[1] != 6
+                    or xs_array.shape[0] == 0):
+                raise ValueError("xs must have shape (n_sources, 6)")
+
+            pA = self.model.occ.addPoint(*map(float, xs_array[0, :3]))
+            pB = self.model.occ.addPoint(*map(float, xs_array[0, 3:6]))
+            electrode_tags = [pA, pB]
+
+        self.model.occ.synchronize()
+
+        if electrode_tags:
+            distance_field = self.model.mesh.field.add("Distance")
+            self.model.mesh.field.setNumbers(
+                distance_field, "PointsList", electrode_tags
+            )
+
+            threshold_field = self.model.mesh.field.add("Threshold")
+            self.model.mesh.field.setNumber(
+                threshold_field, "InField", distance_field
+            )
+            self.model.mesh.field.setNumber(threshold_field, "SizeMin", size_near)
+            self.model.mesh.field.setNumber(threshold_field, "SizeMax", size_far)
+            self.model.mesh.field.setNumber(threshold_field, "DistMin", dist_near)
+            self.model.mesh.field.setNumber(threshold_field, "DistMax", dist_far)
+            self.model.mesh.field.setAsBackgroundMesh(threshold_field)
 
         volume_group = self.model.addPhysicalGroup(
             3, [self.volume_tag], tag=1
@@ -378,74 +418,35 @@ class GridFE(BaseFE):
         }
 
 
-    # def ind(self, entity, component=None):
-    #     """Return the zero-based index of a cell, edge, or face."""
-    #     self._build_entity_indices()
-
-    #     if component not in self._entity_indices:
-    #         raise ValueError("component must be None, 'edge', or 'face'")
-
-    #     if component is None and isinstance(entity, tuple) and len(entity) == 3:
-    #         axes = tuple(np.asarray(ids) for ids in entity)
-
-    #     if all(ids.ndim == 1 for ids in axes):
-    #         for ids in axes:
-    #             if ids.size and ids.dtype.kind not in "iu":
-    #                 raise TypeError("Cell indices must be integers")
-    #             if np.any((ids < 0) | (ids >= self.nc)):
-    #                 raise IndexError("Cell index outside grid")
-
-    #         ix, iy, iz = (ids.astype(np.intp, copy=False) for ids in axes)
-    #         return np.intersect1d(np.intersect1d(ix, iy), iz)
-
-    #     entities = np.asarray(entity)
-    #     if entities.size and entities.dtype.kind not in "iu":
-    #         raise TypeError("Gmsh tags must be integers")
-
-    #     index = self._entity_indices[component]
-    #     try:
-    #         if component is None:
-    #             result = [index[tag] for tag in entities.ravel()]
-    #             shape = entities.shape
-    #         else:
-    #             width = 2 if component == "edge" else 3
-    #             if entities.ndim == 0 or entities.shape[-1] != width:
-    #                 raise ValueError(f"Each {component} requires {width} node tags")
-
-    #             keys = np.sort(entities.reshape(-1, width), axis=1)
-    #             result = [index[tuple(key)] for key in keys]
-    #             shape = entities.shape[:-1]
-    #     except KeyError as exc:
-    #         raise IndexError(f"Unknown mesh entity: {exc.args[0]}") from None
-
-    #     if shape == ():
-    #         return int(result[0])
-    #     return np.asarray(result, dtype=np.intp).reshape(shape)
-
     def ind(self, coord, component=None):
         """
         Return the index of a voxel from its coordinate.
         """
-        x, y, z = coord
+        tags = np.array([])
+        for c in coord:
+            x, y, z = c
 
-        # idx = np.where(self.nodes_idx == i)
-        element_tag, element_type, node_tags, u, v, w = gmsh.model.mesh.getElementByCoordinates(
-            x, y, z, dim=3
-        )
+            # idx = np.where(self.nodes_idx == i)
+            element_tag, element_type, node_tags, u, v, w = self.model.mesh.getElementByCoordinates(
+                x, y, z, dim=3
+            )
+            tags = np.append(tags, element_tag)
 
-        print("element_tag", element_tag)
-
-        # return self.nodes[idx[0]][0] if len(idx) > 0 else None
+        return tags
     
 
-    def revind(self, coord, component=None):
+    def revind(self, tag, component=None):
         """
         Return the coordinate of a voxel from its index.
         """
 
-        idx = np.where(np.all(self.nodes == coord, axis=1))
-
-        return self.nodes_idx[idx[0]][0] if len(idx) > 0 else None
+        elem_type, node_tags, dim, entity_tag = self.model.mesh.getElement(tag)
+        
+        node_coords = np.array([self.model.mesh.getNode(n)[0] for n in node_tags])
+        
+        centroid = np.mean(node_coords, axis=0)
+        
+        return node_coords, centroid
 
 
     def __update_n(self):

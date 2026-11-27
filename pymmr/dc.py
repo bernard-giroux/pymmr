@@ -116,13 +116,13 @@ class GridDC:
 
     units_scaling_factors = {'mV': 1.e3, 'V': 1.0}
 
-    def __init__(self, param_fv, units='mV', comm=None, n_threads=1):
+    def __init__(self, param_fv, units='mV', comm=None, n_threads=1, xs=None):
         if len(param_fv) not in (2, 3):
             raise ValueError('GridDC: param_fv must have 2 or 3 elements')
 
         if len(param_fv) == 3:
             if param_fv[0].ndim == 1:
-                self.fv = GridFE(param_fv, comm, n_threads)
+                self.fv = GridFE(param_fv, comm, n_threads, xs=xs)
             else:
                 self.fv = MeshFE(param_fv, comm, n_threads)
         else:
