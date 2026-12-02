@@ -66,18 +66,30 @@ g.set_survey_mmr(xs=c1c2, xo=xo, cs=1.0)
 g.apply_bc = True
 
 
-sigma = 0.001 + np.zeros((g.dc.nc,))
+sigma = 0.001 + np.zeros((g.fv.nc,))
 
 
-ix = np.where(np.logical_and(g.fv.xc > -200, g.fv.xc < 200))[0] # Nous donne les indices gmsh des voxels
-iy = np.where(np.logical_and(g.fv.yc > -200, g.fv.yc < 200))[0]
-iz = np.where(np.logical_and(g.dc.fv.zc < -80, g.dc.fv.zc > -480))[0]
+# ix = np.where(np.logical_and(g.fv.xc > -200, g.fv.xc < 200))[0] # Nous donne les indices gmsh des voxels
+# iy = np.where(np.logical_and(g.fv.yc > -200, g.fv.yc < 200))[0]
+# iz = np.where(np.logical_and(g.dc.fv.zc < -80, g.dc.fv.zc > -480))[0]
 
-sigma[np.unique(np.r_[ix, iy, iz])] = 0.1
+# sigma[np.unique(np.r_[ix, iy, iz])] = 0.1
+
+sigma = np.full(g.fv.nc, 0.001)  # background: 1000 ohm m
+inside = (
+    (g.fv.xc > -200) & (g.fv.xc < 200)
+    & (g.fv.yc > -200) & (g.fv.yc < 200)
+    & (g.fv.zc > -480) & (g.fv.zc < -80)
+)
+
+sigma[inside] = 0.1  # anomaly: 10 ohm m
+
+
+g.fv.show_conductivity(sigma, cut_y=0)
 
 # %%
 
-coord, dobs1 = g.fwd_mod(sigma)
+coord, dobs1 = g.fwd_mod(sigma, use_gpu=True)
 import pandas as pd
 df = pd.DataFrame(np.c_[coord, dobs1], columns=['x', 'y', 'z', 'Bx', 'By', 'Bz'])
 df.to_csv(r"C:\Users\obour\OneDrive - Université Laval\Bureau\data_mmr.csv", index=False)

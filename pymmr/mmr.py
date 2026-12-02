@@ -439,7 +439,7 @@ class GridMMR:
     def fromVTK(self, fieldname, filename):
         return self.fv.fromVTK(fieldname, filename)
 
-    def fwd_mod(self, sigma, calc_sens=False, keep_solver=False):
+    def fwd_mod(self, sigma, calc_sens=False, keep_solver=False, use_gpu=False):
         """Forward modelling.
 
         Parameters
@@ -450,6 +450,8 @@ class GridMMR:
             Calculate sensitivity matrix.
         keep_solver : bool, optional
             Use solver instantiated in a previous `fwd_mod` run.
+        use_gpu : bool, optional
+            Use GPU for computations.
 
         Returns
         -------
@@ -719,7 +721,7 @@ class GridMMR:
 
         top_tags = surface_tags[mask]
         top_xyz = surface_xyz[mask]
-
+        """
         ## Biot-Savart law to compute magnetic field B from current density J
         mu0 = 4*np.pi*1e-7
         cst = mu0 / (4*np.pi)
@@ -739,6 +741,71 @@ class GridMMR:
             Bz[i] = cst * np.sum(cross[:, 2] * vols / r3) * 1e12
 
         return top_xyz, np.column_stack((Bx, By, Bz))
+        """
+
+        # Choose the array backend.
+        xp = np
+        if use_gpu:
+            import cupy as cp
+            xp = cp
+
+        # Cell centers, volumes, current density and observation coordinates.
+        # J and pts must describe cells in the same order.
+        pts = np.asarray(self.fv.centre_voxels()).T
+        vols = self.fv.volume_voxels()
+
+        # Transfer inputs once when using the GPU.
+        pts_dev = xp.asarray(pts, dtype=xp.float64)
+        vols_dev = xp.asarray(vols, dtype=xp.float64)
+        J_dev = xp.asarray(J, dtype=xp.float64)
+        obs_dev = xp.asarray(top_xyz, dtype=xp.float64)
+
+        n_obs = len(top_xyz)
+        n_cells = len(pts)
+
+        B_dev = xp.zeros((n_obs, 3), dtype=xp.float64)
+
+        # Limit temporary memory by batching observations and source cells.
+        obs_batch = 16
+        cell_batch = 65536
+
+        for i in range(0, n_obs, obs_batch):
+            i_end = min(i + obs_batch, n_obs)
+
+            for k in range(0, n_cells, cell_batch):
+                k_end = min(k + cell_batch, n_cells)
+
+                # Shape: (observations in batch, cells in batch, 3).
+                R = (
+                    obs_dev[i:i_end, None, :]
+                    - pts_dev[None, k:k_end, :]
+                )
+
+                r2 = xp.sum(R * R, axis=2)
+                inv_r3 = r2 ** (-1.5)
+
+                # Biot–Savart: (J × R) * volume / |R|³.
+                contribution = xp.cross(
+                    J_dev[None, k:k_end, :],
+                    R,
+                )
+                contribution *= (
+                    vols_dev[None, k:k_end, None]
+                    * inv_r3[:, :, None]
+                )
+
+                B_dev[i:i_end] += xp.sum(contribution, axis=1)
+
+        # mu0 / (4*pi) = 1e-7; convert teslas to pT.
+        B_dev *= 1e5
+
+        # Return NumPy arrays for the existing plotting and CSV code.
+        if use_gpu:
+            B = cp.asnumpy(B_dev, blocking=True)
+        else:
+            B = B_dev
+
+        return top_xyz, B
 
 
         # if self.fv.nc == self.dc.fv.nc:

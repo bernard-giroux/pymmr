@@ -289,11 +289,9 @@ class GridFE(BaseFE):
         self.z = z
         self.dim = 3
 
-
-        print("Dans Finite element")
-
         # Initialize the mesh
-        gmsh.initialize()
+        if not gmsh.isInitialized():
+            gmsh.initialize()
         self.model = gmsh.model # the model
         self.model.add("GridFE")
 
@@ -355,6 +353,9 @@ class GridFE(BaseFE):
 
         self.model.mesh.generate(self.dim) # Generate the mesh
 
+        for _ in range(1):
+            self.model.mesh.refine()
+
         mesh_data = gmshio.model_to_mesh(self.model, MPI.COMM_WORLD, rank=0, gdim=3)
 
         self.domain = mesh_data.mesh
@@ -392,9 +393,85 @@ class GridFE(BaseFE):
         self.yc = self.centre_voxels()[1] # Y coordinates of the voxel centers
         self.zc = self.centre_voxels()[2] # Z coordinates of the voxel centers
 
-
+        # Keep Gmsh element tags in the same order as xc, yc and zc.
+        _, element_tag_blocks, _ = self.model.mesh.getElements(dim=3)
+        self.cell_element_tags = np.concatenate(element_tag_blocks)
+        # Open the viewer later, after the conductivity has been defined.
         # This line halts script execution and opens the interactive viewer
-        gmsh.fltk.run()
+        # gmsh.fltk.run()
+
+    
+    def show_conductivity(self, sigma, cut_y=0.0, cut_x=None):
+        """Display conductivity in S/m, in Gmsh cell order.
+
+        cut_x keeps x >= cut_x; cut_y keeps y >= cut_y. Set either parameter
+        to None to disable that cut, or both to None for the whole volume.
+        When both cuts are enabled, keep their intersection. The default
+        preserves the original y=0 cutaway. This viewer is intended for the
+        serial Windows workflow used in example_mmr.py.
+        """
+        if self.domain.comm.size != 1:
+            raise ValueError("Open this Gmsh viewer with a single MPI process.")
+        sigma = np.asarray(sigma, dtype=float)
+        if sigma.shape != (self.nc,):
+            raise ValueError(f"sigma must have shape ({self.nc},)")
+        if not np.all(np.isfinite(sigma)) or np.any(sigma <= 0):
+            raise ValueError("Conductivity must be finite and strictly positive.")
+        for axis, cut, bounds in (("x", cut_x, self.x), ("y", cut_y, self.y)):
+            if cut is not None and not bounds[0] < cut < bounds[-1]:
+                raise ValueError(f"cut_{axis} must lie strictly inside the domain.")
+
+        previous_model = self.model.getCurrent()
+        self.model.setCurrent("GridFE")
+        try:
+            view = gmsh.view.add("Conductivity [S/m]")
+            gmsh.view.addModelData(
+                view, 0, "GridFE", "ElementData",
+                self.cell_element_tags, sigma[:, None], numComponents=1,
+            )
+
+            # Apply each enabled half-space cut to the preceding result.
+            for cut, normal in ((cut_x, (1, 0, 0)), (cut_y, (0, 1, 0))):
+                if cut is None:
+                    continue
+                gmsh.plugin.setNumber("CutPlane", "View", gmsh.view.getIndex(view))
+                gmsh.plugin.setNumber("CutPlane", "A", normal[0])
+                gmsh.plugin.setNumber("CutPlane", "B", normal[1])
+                gmsh.plugin.setNumber("CutPlane", "C", normal[2])
+                gmsh.plugin.setNumber("CutPlane", "D", -float(cut))
+                gmsh.plugin.setNumber("CutPlane", "ExtractVolume", 1)
+                gmsh.plugin.setNumber("CutPlane", "Visible", 0)
+                cut_view = gmsh.plugin.run("CutPlane")
+                gmsh.view.option.setNumber(view, "Visible", 0)
+                view = cut_view
+                gmsh.view.option.setString(view, "Name", "Conductivity [S/m]")
+
+            gmsh.view.option.setNumber(view, "Visible", 1)
+            gmsh.view.option.setNumber(view, "ShowScale", 1)
+            gmsh.view.option.setNumber(view, "IntervalsType", 2)
+            gmsh.view.option.setNumber(view, "ScaleType", 2)  # logarithmic
+            gmsh.view.option.setNumber(view, "RangeType", 2)  # custom range
+            lower, upper = float(sigma.min()), float(sigma.max())
+            if lower == upper:  # also allow a homogeneous model
+                lower, upper = lower / 10, upper * 10
+            gmsh.view.option.setNumber(view, "CustomMin", lower)
+            gmsh.view.option.setNumber(view, "CustomMax", upper)
+            gmsh.view.option.setNumber(view, "ShowElement", 0)
+
+            # Hide the uncolored mesh; retain the geometry outline.
+            gmsh.option.setNumber("Mesh.Points", 0)
+            gmsh.option.setNumber("Mesh.Lines", 0)
+            gmsh.option.setNumber("Mesh.SurfaceEdges", 0)
+            gmsh.option.setNumber("Mesh.SurfaceFaces", 0)
+            gmsh.option.setNumber("Mesh.VolumeEdges", 0)
+            gmsh.option.setNumber("Mesh.VolumeFaces", 0)
+            gmsh.option.setNumber("Geometry.Points", 0)
+            gmsh.option.setNumber("Geometry.Surfaces", 0)
+            gmsh.option.setNumber("Geometry.Volumes", 0)
+            gmsh.fltk.run()  # close the window to continue the script
+            return view
+        finally:
+            self.model.setCurrent(previous_model)
 
 
     def _build_entity_indices(self):
