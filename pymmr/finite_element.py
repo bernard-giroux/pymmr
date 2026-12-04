@@ -305,10 +305,10 @@ class GridFE(BaseFE):
         # gmsh.option.setNumber("Mesh.MeshSizeMax", self.x[1]-self.x[0])
         # gmsh.option.setNumber("Mesh.MeshSizeMin", self.x[1]-self.x[0])#self.x[1]-self.x[0])
         # Tailles cibles et distances de raffinement (en metres).
-        size_near = (self.x[1]-self.x[0])//100 #5.0
-        size_far = self.x[1]-self.x[0] #60.0
+        size_near = (self.x[1]-self.x[0])//300 #5.0
+        size_far = (self.x[1]-self.x[0]) #60.0
         dist_near = 0.0
-        dist_far = self.x[1]-self.x[0]
+        dist_far = 3 * (self.x[1]-self.x[0])
 
         # Autoriser des tailles differentes pres et loin des electrodes.
         gmsh.option.setNumber("Mesh.MeshSizeMin", size_near)
@@ -398,7 +398,7 @@ class GridFE(BaseFE):
         self.cell_element_tags = np.concatenate(element_tag_blocks)
         # Open the viewer later, after the conductivity has been defined.
         # This line halts script execution and opens the interactive viewer
-        # gmsh.fltk.run()
+        gmsh.fltk.run()
 
     
     def show_conductivity(self, sigma, cut_y=0.0, cut_x=None):

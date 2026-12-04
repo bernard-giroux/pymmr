@@ -28,9 +28,10 @@ os.chdir(ROOT / "examples")
 
 # %%
 
-x = np.arange(-60.0 * 16, 60.01 * 16, 60) # 33
-y = np.arange(-60.0 * 16, 60.01 * 16, 60) # 33
-z = np.arange(-60.0 * 16, 0.01, 60) # 17
+
+x = np.arange(-60.0 * 16, 60.01 * 16, 960) # 33
+y = np.arange(-60.0 * 16, 60.01 * 16, 960) # 33
+z = np.arange(-60.0 * 16, 0.01, 960) # 17
 
 
 print('dim',x.shape, y.shape, z.shape, x[0], x[-1], y[0], y[-1], z[0], z[-1])
@@ -76,11 +77,13 @@ sigma = 0.001 + np.zeros((g.fv.nc,))
 # sigma[np.unique(np.r_[ix, iy, iz])] = 0.1
 
 sigma = np.full(g.fv.nc, 0.001)  # background: 1000 ohm m
+
 inside = (
-    (g.fv.xc > -200) & (g.fv.xc < 200)
-    & (g.fv.yc > -200) & (g.fv.yc < 200)
-    & (g.fv.zc > -480) & (g.fv.zc < -80)
+    (g.fv.xc >= -200) & (g.fv.xc <= 200)
+    & (g.fv.yc >= -200) & (g.fv.yc <= 200)
+    & (g.fv.zc >= -480) & (g.fv.zc <= -80)
 )
+
 
 sigma[inside] = 0.1  # anomaly: 10 ohm m
 
@@ -90,6 +93,8 @@ g.fv.show_conductivity(sigma, cut_y=0)
 # %%
 
 coord, dobs1 = g.fwd_mod(sigma, use_gpu=True)
+
+
 import pandas as pd
 df = pd.DataFrame(np.c_[coord, dobs1], columns=['x', 'y', 'z', 'Bx', 'By', 'Bz'])
 df.to_csv(r"C:\Users\obour\OneDrive - Université Laval\Bureau\data_mmr.csv", index=False)

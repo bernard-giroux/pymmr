@@ -439,7 +439,76 @@ class GridMMR:
     def fromVTK(self, fieldname, filename):
         return self.fv.fromVTK(fieldname, filename)
 
-    def fwd_mod(self, sigma, calc_sens=False, keep_solver=False, use_gpu=False):
+
+    def _solve_cudss(self):
+        """Solve the assembled PETSc system with cuDSS on one NVIDIA GPU.
+
+        FEniCSx assembles on the CPU. Export that matrix in CSR form, solve on
+        the GPU, check the residual, and copy the potential back to DOLFINx.
+        This is a separate direct solver backend, not GPU-enabled PARDISO.
+        """
+        if self.fv.domain.comm.size != 1:
+            raise ValueError("The cuDSS backend requires one MPI process.")
+
+        try:
+            import cupy as cp
+            import cupyx.scipy.sparse as gpu_sparse
+            from nvmath.sparse.advanced import DirectSolver
+        except ImportError as exc:
+            raise ImportError(
+                'The cuDSS backend requires CuPy and nvmath-python. In the '
+                'same Python environment, install: '
+                'python -m pip install "nvmath-python[cu12]"'
+            ) from exc
+
+        self.b.assemblyBegin()
+        self.b.assemblyEnd()
+        rowptr, colidx, values = self.A.getValuesCSR()
+        shape = self.A.getSize()
+        rhs = self.b.getArray(readonly=True).copy()
+
+        # Use int32 indices for compatibility across cuDSS wrapper versions.
+        max_index = np.iinfo(np.int32).max
+        if max(shape) > max_index or int(rowptr[-1]) > max_index:
+            raise ValueError("This cuDSS bridge requires int32-compatible CSR indices.")
+
+        cp.cuda.get_current_stream().synchronize()
+        started = time.perf_counter()
+        A_gpu = gpu_sparse.csr_matrix(
+            (cp.asarray(values), cp.asarray(colidx, dtype=cp.int32),
+                cp.asarray(rowptr, dtype=cp.int32)),
+            shape=shape,
+        )
+        b_gpu = cp.asarray(rhs)
+
+        with DirectSolver(A_gpu, b_gpu) as gpu_solver:
+            gpu_solver.plan()
+            gpu_solver.factorize()
+            solution_gpu = gpu_solver.solve()
+            # This blocking copy also waits for completion before freeing resources.
+            solution = cp.asnumpy(solution_gpu, blocking=True)
+
+        elapsed = time.perf_counter() - started
+        A_cpu = sp.csr_matrix((values, colidx, rowptr), shape=shape)
+        residual = np.linalg.norm(A_cpu @ solution - rhs)
+        rhs_norm = np.linalg.norm(rhs)
+        relative_residual = residual / max(rhs_norm, np.finfo(float).tiny)
+        if not np.all(np.isfinite(solution)) or not np.isfinite(relative_residual):
+            raise RuntimeError("cuDSS returned a non-finite solution or residual.")
+        if relative_residual > 1e-8:
+            raise RuntimeError(
+                f"cuDSS relative residual {relative_residual:.3e} exceeds 1e-8."
+            )
+
+        self.uh.x.petsc_vec.getArray()[:] = solution
+        self.uh.x.scatter_forward()
+        print(f"Linear solver: cuDSS (GPU), {elapsed:.3f} s, "
+                f"relative residual={relative_residual:.3e}", flush=True)
+        return relative_residual
+    
+
+    def fwd_mod(self, sigma, calc_sens=False, keep_solver=False, use_gpu=False,
+                linear_solver="pardiso"):
         """Forward modelling.
 
         Parameters
@@ -477,9 +546,28 @@ class GridMMR:
         # Densité de courrant J
         # Champ magnétique B
 
+        num_cells = self.fv.domain.topology.index_map(self.fv.domain.topology.dim).size_local
+        geometry_dofs = self.fv.domain.geometry.dofmap[:num_cells]
+        vertices = self.fv.domain.geometry.x[geometry_dofs, :3]
+        pts = vertices.mean(axis=1)
+        edges = vertices[:, 1:, :] - vertices[:, :1, :]
+        vols = np.abs(np.linalg.det(edges)) / 6.0
+
+        from scipy.spatial import cKDTree
+        input_centers = np.column_stack((self.fv.xc, self.fv.yc, self.fv.zc))
+        sigma = np.asarray(sigma, dtype=float)
+        distance, fem_to_gmsh = cKDTree(input_centers).query(pts)
+        tolerance = 1e-8 * max(1.0, float(np.ptp(pts, axis=0).max()))
+        self.fem_to_gmsh = fem_to_gmsh
+
         self.Q = fem.functionspace(self.fv.domain, ("DG", 0)) # Créer un espace de fonction constante (ordre 0)
         self.V_space = fem.functionspace(self.fv.domain, ("Lagrange", 1)) # Créer un espace de fonction linéaire (ordre 1)
         self.sigma = fem.Function(self.Q) # Sigma fonction de Q
+        sigma_dofs = np.asarray([
+            self.Q.dofmap.cell_dofs(c)[0] for c in range(num_cells)
+        ], dtype=np.int32)
+        self.sigma.x.array[sigma_dofs] = sigma[fem_to_gmsh]
+        self.sigma.x.scatter_forward()
         self.sigma.x.array[:] = sigma
         self.b = fem.petsc.assemble_vector(fem.form(fem.Constant(self.fv.domain, 0.0) * ufl.TestFunction(self.V_space) * ufl.dx))
         self.u, self.v = ufl.TrialFunction(self.V_space), ufl.TestFunction(self.V_space) # Fonction de solution et de poid
@@ -609,73 +697,77 @@ class GridMMR:
                 f"position={coordinates[dof_B]}"
             )
 
-        solver = PETSc.KSP().create(self.fv.domain.comm)
-        solver.setOperators(self.A)
-
-        solver_name = 'pardiso'
-
-        pc = solver.getPC()
-
-        if solver_name == "cg_hypre":
-            solver.setType("cg")
-            pc.setType("hypre")
-            pc.setHYPREType("boomeramg")
-
-        elif solver_name == "pardiso":
-
-            solver.setType("preonly")
-            pc.setType("lu")
-            pc.setFactorSolverType("mkl_pardiso")
-
-        elif solver_name == "cluster_pardiso":
-
-            solver.setType("preonly")
-            pc.setType("lu")
-            pc.setFactorSolverType("mkl_cpardiso")
-
-        elif solver_name == "mumps":
-            solver.setType("preonly")
-            pc.setType("lu")
-            pc.setFactorSolverType("mumps")
-
-        elif solver_name == "direct_lu":
-            solver.setType("preonly")
-            pc.setType("lu")
-
-        elif solver_name == "AMG":
-            solver.setType("cg")
-            pc.setType("gamg")
-            solver.setTolerances(rtol=1e-8, max_it=2000)
-
+        solver_name = linear_solver
+        if solver_name == "cudss":
+            self._solve_cudss()
         else:
-            raise ValueError(f"Unknown solver_name: {solver_name}")
+            solver = PETSc.KSP().create(self.fv.domain.comm)
+            solver.setOperators(self.A)
 
-        solver.setTolerances(rtol=1e-10, atol=1e-12, max_it=5000)
+            solver_name = 'pardiso'
 
-        self.b.assemblyBegin()
-        self.b.assemblyEnd()
+            pc = solver.getPC()
 
-        try:
-            print("Début de la résolution PARDISO...", flush=True)
-            solver.solve(self.b, self.uh.x.petsc_vec)
-        except PETSc.Error as e:
-            raise RuntimeError(
-                f"PETSc failed with solver '{solver_name}'. "
-                "Si c'est 'pardiso', PETSc n'est probablement pas compilé avec MKL PARDISO."
-            ) from e
+            if solver_name == "cg_hypre":
+                solver.setType("cg")
+                pc.setType("hypre")
+                pc.setHYPREType("boomeramg")
 
-        self.uh.x.scatter_forward()
+            elif solver_name == "pardiso":
 
-        reason = solver.getConvergedReason()
-        its = solver.getIterationNumber()
+                solver.setType("preonly")
+                pc.setType("lu")
+                pc.setFactorSolverType("mkl_pardiso")
 
-        if self.fv.domain.comm.rank == 0:
-            print(f"Solver: {solver_name}")
-            print(f"Iterations: {its}")
-            print(f"Convergence reason: {reason}")
+            elif solver_name == "cluster_pardiso":
 
-        if reason < 0:
-            raise RuntimeError(f"Solver failed with PETSc reason {reason}")
+                solver.setType("preonly")
+                pc.setType("lu")
+                pc.setFactorSolverType("mkl_cpardiso")
+
+            elif solver_name == "mumps":
+                solver.setType("preonly")
+                pc.setType("lu")
+                pc.setFactorSolverType("mumps")
+
+            elif solver_name == "direct_lu":
+                solver.setType("preonly")
+                pc.setType("lu")
+
+            elif solver_name == "AMG":
+                solver.setType("cg")
+                pc.setType("gamg")
+                solver.setTolerances(rtol=1e-8, max_it=2000)
+
+            else:
+                raise ValueError(f"Unknown solver_name: {solver_name}")
+
+            solver.setTolerances(rtol=1e-10, atol=1e-12, max_it=5000)
+
+            self.b.assemblyBegin()
+            self.b.assemblyEnd()
+
+            try:
+                print("Début de la résolution PARDISO...", flush=True)
+                solver.solve(self.b, self.uh.x.petsc_vec)
+            except PETSc.Error as e:
+                raise RuntimeError(
+                    f"PETSc failed with solver '{solver_name}'. "
+                    "Si c'est 'pardiso', PETSc n'est probablement pas compilé avec MKL PARDISO."
+                ) from e
+
+            self.uh.x.scatter_forward()
+
+            reason = solver.getConvergedReason()
+            its = solver.getIterationNumber()
+
+            if self.fv.domain.comm.rank == 0:
+                print(f"Solver: {solver_name}")
+                print(f"Iterations: {its}")
+                print(f"Convergence reason: {reason}")
+
+            if reason < 0:
+                raise RuntimeError(f"Solver failed with PETSc reason {reason}")
 
 
         # On calcule la densité de courant J = -sigma * grad(u)
@@ -721,27 +813,6 @@ class GridMMR:
 
         top_tags = surface_tags[mask]
         top_xyz = surface_xyz[mask]
-        """
-        ## Biot-Savart law to compute magnetic field B from current density J
-        mu0 = 4*np.pi*1e-7
-        cst = mu0 / (4*np.pi)
-        
-        pts = np.array(self.fv.centre_voxels()).T
-        vols = self.fv.volume_voxels()
-
-
-        Bx, By, Bz = np.zeros(len(top_xyz)), np.zeros(len(top_xyz)), np.zeros(len(top_xyz))
-
-        for i, obs in enumerate(top_xyz):
-            R = obs[None, :] - pts
-            r3 = (np.sum(R**2, axis=1))**1.5
-            cross = np.cross(J, R)
-            Bx[i] = cst * np.sum(cross[:, 0] * vols / r3) * 1e12
-            By[i] = cst * np.sum(cross[:, 1] * vols / r3) * 1e12
-            Bz[i] = cst * np.sum(cross[:, 2] * vols / r3) * 1e12
-
-        return top_xyz, np.column_stack((Bx, By, Bz))
-        """
 
         # Choose the array backend.
         xp = np
@@ -806,173 +877,27 @@ class GridMMR:
             B = B_dev
 
         return top_xyz, B
+        
+        """## Biot-Savart law to compute magnetic field B from current density J
+        mu0 = 4*np.pi*1e-7
+        cst = mu0 / (4*np.pi)
+        
+        pts = np.array(self.fv.centre_voxels()).T
+        vols = self.fv.volume_voxels()
 
 
-        # if self.fv.nc == self.dc.fv.nc:
-        #     self._add_air()
+        Bx, By, Bz = np.zeros(len(top_xyz)), np.zeros(len(top_xyz)), np.zeros(len(top_xyz))
 
-        # if self.xs is None:
-        #     raise ValueError('Source term undefined')
+        for i, obs in enumerate(top_xyz):
+            R = obs[None, :] - pts
+            r3 = (np.sum(R**2, axis=1))**1.5
+            cross = np.cross(J, R)
+            Bx[i] = cst * np.sum(cross[:, 0] * vols / r3) * 1e12
+            By[i] = cst * np.sum(cross[:, 1] * vols / r3) * 1e12
+            Bz[i] = cst * np.sum(cross[:, 2] * vols / r3) * 1e12
 
-        # if self.xo is None:
-        #     raise ValueError('Measurement points undefined')
-
-        # if self.verbose and self.fv.comm.rank == 0:
-        #     print('\nForward modelling - Magnetometric resistivity')
-        #     self.dc.print_info()
-        #     if self.fv.solver_A is not None:
-        #         self.fv.solver_A.print_info()
-
-        # if calc_sens and not isinstance(self.dc.fv, GridFE):
-        #     # tetrahedral meshes lack the face operators used for the sensitivity
-        #     raise NotImplementedError('Sensitivity computation implemented only for 3D rectilinear grids')
-
-        # if not self.acq_checked:
-        #     self.check_acquisition()
-
-        # if self.in_inv and self.dc.c1c2 is not None:
-        #     # joint inversion
-        #     res_dc = self.dc.fwd_mod(sigma, calc_sens=calc_sens)
-
-        # c1c2_u_save = copy.copy(self.dc.c1c2_u)
-        # cs12_u_save = copy.copy(self.dc.cs12_u)
-        # self.dc.c1c2_u = self.xs_u
-        # self.dc.cs12_u = self.cs_u
-        # self.dc.sort_electrodes = False
-
-        # if self.verbose and self.fv.comm.rank == 0:
-        #     print('  Computing interpolation matrices ... ', end='', flush=True)
-        # Qx, Qy, Qz = self._build_Q(self.xo_all)
-        # if self.pod_p1p2 is not None:
-        #     self.Q_pod_e = self._build_Q_pod_e()
-        # if self.verbose and self.fv.comm.rank == 0:
-        #     print('done.')
-        # self.Q = Qx, Qy, Qz
-
-        # # get current density from forward DC modeling
-        # if self.verbose and self.fv.comm.rank == 0:
-        #     print('  Computing current density ... ', end='', flush=True)
-        # # The image of surface electrodes (moved to the first cell centre) improves DC data, but the MMR
-        # # field computed from the current density is less accurate with it: not used here (DC data of a
-        # # joint inversion, computed above, still use it)
-        # # (the voltages returned by this call are not used: no analytic primary field either)
-        # images = getattr(self.dc.fv, 'surface_images', None)
-        # exact_primary = self.dc.exact_primary
-        # if images is not None:
-        #     self.dc.fv.surface_images = False
-        # self.dc.exact_primary = False
-        # try:
-        #     _, Jdc = self.dc.fwd_mod(sigma, calc_J=True)
-        # finally:
-        #     if images is not None:
-        #         self.dc.fv.surface_images = images
-        #     self.dc.exact_primary = exact_primary
-        # u_dc = self.dc.u.copy()
-
-        # if self.verbose and self.fv.comm.rank == 0:
-        #     print('done.')
-
-        # Jx = Jdc[:self.dc.fv.nfx, :]
-        # Jy = Jdc[self.dc.fv.nfx:(self.dc.fv.nfx+self.dc.fv.nfy), :]
-        # Jz = Jdc[(self.dc.fv.nfx+self.dc.fv.nfy):, :]
-
-        # if self.verbose and self.fv.comm.rank == 0:
-        #     print('  Solving MMR system')
-
-        # # create MMR source term from Jdc (J is 0 in air)
-        # q = np.zeros((self.fv.nf, self.xs_u.shape[0]))
-        # for i in range(self.xs_u.shape[0]):
-        #     q[:self.dc.fv.nfx, i] = Jx[:, i]
-        #     q[self.fv.nfx:(self.fv.nfx+self.dc.fv.nfy), i] = Jy[:, i]
-        #     q[(self.fv.nfx+self.fv.nfy):(self.fv.nfx+self.fv.nfy+self.dc.fv.nfz), i] = Jz[:, i]
-
-        # if self.fv.solver_A is None or keep_solver is False:
-        #     self.fv.solver_A = Solver(self.fv.get_solver_params(), self._build_A(), verbose=(self.verbose>1))
-        # if self.fv.solver_A.A is None:
-        #     self.fv.solver_A.A = self._build_A()
-        # if self.verbose and self.fv.comm.rank == 0:
-        #     total_memory_bytes = self.fv.solver_A.A.data.nbytes + \
-        #                          self.fv.solver_A.A.indptr.nbytes + \
-        #                          self.fv.solver_A.A.indices.nbytes
-
-        #     print("      Memory footprint of A : {0:4.2f} MB".format(float(total_memory_bytes)/1048576), flush=True)
-        # self.u = self.fv.solver_A.solve(q)
-
-        # B = self.C_f @ self.u
-        # Bx = self._units_scaling * B[:self.fv.nex, :]
-        # By = self._units_scaling * B[self.fv.nex:(self.fv.nex+self.fv.ney), :]
-        # Bz = self._units_scaling * B[(self.fv.nex+self.fv.ney):, :]
-
-        # no = self.xo_all.shape[0]
-        # data = np.empty((no*q.shape[1], self.xo_all.shape[1]))
-        # data[:, 0] = (Qx @ Bx).T.flatten()
-        # data[:, 1] = (Qy @ By).T.flatten()
-        # data[:, 2] = (Qz @ Bz).T.flatten()
-
-        # if self.Q_pod_e is not None:
-        #     data_pod_e = np.empty((no * q.shape[1], self.xo_all.shape[1]))
-        #     for n in range(3):
-        #         data_pod_e[:, n] = (self.Q_pod_e[n] @ u_dc).T.flatten()
-        #     data_pod_e = self.dc._units_scaling * data_pod_e[self.ind_back, :]
-        # else:
-        #     data_pod_e = None
-
-        # if not self.in_inv:
-        #     data = data[self.ind_back, :]
-        # else:
-        #     self.dc.sort_electrodes = True
-        #     data = self.data_to_obs(data, False)
-
-        # if calc_sens:
-        #     if self.verbose and self.fv.comm.rank == 0:
-        #         print('  Computing sensitivity')
-        #         print('    Computing adjoint terms ... ', end='', flush=True)
-
-        #     q = self._adj()
-        #     M = self.dc.fv.build_M(sigma)
-        #     q_a = self.dc.fv.D @ M @ q
-        #     t = np.max(np.abs(q_a), axis=0)
-        #     q_a /= np.tile(t, (q_a.shape[0], 1))
-
-        #     if self.verbose and self.fv.comm.rank == 0:
-        #         print('    Solving DC adjoint problem ... ', end='', flush=True)
-        #     self.dc.fwd_mod(calc_J=False, q=q_a)
-        #     if self.verbose and self.fv.comm.rank == 0:
-        #         print('done.')
-
-        #     q2 = self.dc.u * np.tile(t, (self.dc.u.shape[0], 1))
-
-        #     if self.verbose and self.fv.comm.rank == 0:
-        #         print('    Assembling matrices ... ', end='', flush=True)
-        #     sens = np.empty((self.dc.ind_roi.size, self.nobs_mmr*3))
-        #     # d(m_f)/d(ln sigma_i) = m_f^2 w_fi / sigma_i, times face volumes from the adjoint (see _adj)
-        #     S = sp.diags_array(M.diagonal()**2 * self.dc.fv.volume_faces())
-        #     Dm = sp.diags_array(1.0/sigma)
-
-        #     Gf = self.dc.fv.build_G_faces()
-        #     for ns in range(self.xs_u.shape[0]):
-        #         self._fill_jacobian(ns, sens, u_dc, Dm, S, q, q2, Gf)
-
-        #     if self.verbose and self.fv.comm.rank == 0:
-        #         print('done.')
-
-        # if self.verbose and self.fv.comm.rank == 0:
-        #     print('End of modelling.')
-
-        # self.dc.c1c2_u = c1c2_u_save
-        # self.dc.cs12_u = cs12_u_save
-        # if calc_sens:
-        #     if self.in_inv and self.dc.c1c2 is not None:
-        #         data = np.r_[data, res_dc[0].reshape(-1, 1)]
-        #         sens = np.c_[sens, res_dc[1]]
-        #     return data, sens
-        # else:
-        #     if self.in_inv and self.dc.c1c2 is not None:
-        #         data = np.r_[data, res_dc.reshape(-1, 1)]
-        #     if data_pod_e is not None:
-        #         return data, data_pod_e
-        #     else:
-        #         return data
+        return top_xyz, np.column_stack((Bx, By, Bz))"""
+        
 
     def calc_WtW(self, wt, par, m_active, WGx=None, WGy=None, WGz=None, WS=None):
         return self.dc.calc_WtW(wt, par, m_active, WGx, WGy, WGz, WS)
